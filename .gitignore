@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Build outputs
+.next/
+dist/
+out/
+*.tsbuildinfo
+
+# Logs & OS
+*.log
+.DS_Store
+
+# Drizzle
+drizzle/

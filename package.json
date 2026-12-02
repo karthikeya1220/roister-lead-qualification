@@ -1,0 +1,22 @@
+{
+  "name": "roister-lead-qualification",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:web": "npm run dev --workspace=@roister/web",
+    "dev:worker": "npm run dev --workspace=@roister/worker",
+    "build": "npm run build --workspace=@roister/shared && npm run build --workspace=@roister/web && npm run build --workspace=@roister/worker",
+    "test": "npm run test --workspace=@roister/shared",
+    "db:generate": "drizzle-kit generate",
+    "db:push": "drizzle-kit push",
+    "typecheck": "npm run typecheck --workspace=@roister/shared && npm run typecheck --workspace=@roister/web && npm run typecheck --workspace=@roister/worker"
+  },
+  "devDependencies": {
+    "drizzle-kit": "^0.30.6",
+    "typescript": "^5.8.2"
+  }
+}
