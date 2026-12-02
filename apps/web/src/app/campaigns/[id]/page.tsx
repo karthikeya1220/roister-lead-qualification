@@ -162,6 +162,38 @@ export default function CampaignDetailPage() {
     return () => clearInterval(timer);
   }, [campaign, loadCampaign]);
 
+  // Step-driver loop for Vercel serverless execution (runs 1 bounded batch per request)
+  useEffect(() => {
+    if (!campaign) return;
+    if (
+      (campaign.status !== "queued" && campaign.status !== "processing") ||
+      campaign.pauseRequested
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const runSteps = async () => {
+      while (!cancelled) {
+        try {
+          const res = await fetch(`/api/campaigns/${id}/step`, { method: "POST" });
+          const data = (await res.json()) as { done?: boolean; status?: string };
+          await loadCampaign();
+          if (!res.ok || data.done || data.status === "paused" || data.status === "failed") {
+            break;
+          }
+        } catch {
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+    };
+
+    void runSteps();
+    return () => {
+      cancelled = true;
+    };
+  }, [id, campaign?.status, campaign?.pauseRequested, loadCampaign]);
+
   useEffect(() => {
     if (tab === "leads") void loadLeads();
     if (tab === "files") void loadErrors();

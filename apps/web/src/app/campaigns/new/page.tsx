@@ -5,6 +5,52 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FileText, Loader2, Upload } from "lucide-react";
 
+function parseCsvText(text: string): { headers: string[]; rows: string[][] } {
+  const clean = text.replace(/^\uFEFF/, "");
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i]!;
+    if (inQuotes) {
+      if (ch === '"' && clean[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\n") {
+      row.push(cell.replace(/\r$/, ""));
+      if (row.length > 1 || (row[0] ?? "").trim() !== "") {
+        rows.push(row);
+      }
+      row = [];
+      cell = "";
+    } else {
+      cell += ch;
+    }
+  }
+
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell.replace(/\r$/, ""));
+    if (row.length > 1 || (row[0] ?? "").trim() !== "") {
+      rows.push(row);
+    }
+  }
+
+  const headers = rows[0] ?? [];
+  return { headers, rows: rows.slice(1) };
+}
+
 export default function NewCampaignPage() {
   const router = useRouter();
   const [name, setName] = useState("");
@@ -12,9 +58,8 @@ export default function NewCampaignPage() {
   const [icpPdf, setIcpPdf] = useState<File | null>(null);
   const [autoStart, setAutoStart] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [progressLabel, setProgressLabel] = useState("");
   const [error, setError] = useState<string | null>(null);
-
-  const workerUrl = process.env.NEXT_PUBLIC_WORKER_URL || "http://localhost:4000";
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -29,37 +74,80 @@ export default function NewCampaignPage() {
 
     setSubmitting(true);
     setError(null);
+    setProgressLabel("Parsing CSV & extracting ICP...");
+
+    let campaignId: string | null = null;
 
     try {
-      const tokenRes = await fetch("/api/uploads/token", { method: "POST" });
-      const tokenData = (await tokenRes.json()) as { token?: string; error?: string };
-      if (!tokenRes.ok || !tokenData.token) {
-        throw new Error(tokenData.error || "Failed to obtain upload authorization token");
+      const csvText = await csvFile.text();
+      const { headers, rows } = parseCsvText(csvText);
+      if (headers.length === 0) {
+        throw new Error("CSV file appears to be empty or missing headers.");
       }
 
       const formData = new FormData();
       formData.append("name", name.trim());
-      formData.append("autoStart", autoStart ? "true" : "false");
-      formData.append("csvFile", csvFile);
+      formData.append("csvFilename", csvFile.name);
+      formData.append("csvHeaders", JSON.stringify(headers));
       formData.append("icpPdf", icpPdf);
 
-      const uploadRes = await fetch(`${workerUrl}/worker/campaigns`, {
+      const createRes = await fetch("/api/campaigns", {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${tokenData.token}`,
-        },
         body: formData,
       });
-
-      const uploadData = (await uploadRes.json()) as { campaignId?: string; error?: string };
-      if (!uploadRes.ok || !uploadData.campaignId) {
-        throw new Error(uploadData.error || "Campaign upload failed");
+      const createData = (await createRes.json()) as { campaignId?: string; error?: string };
+      if (!createRes.ok || !createData.campaignId) {
+        throw new Error(createData.error || "Failed to create campaign");
       }
 
-      router.push(`/campaigns/${uploadData.campaignId}`);
+      campaignId = createData.campaignId;
+
+      const CHUNK_SIZE = 500;
+      const total = rows.length;
+      for (let i = 0; i < total; i += CHUNK_SIZE) {
+        const slice = rows.slice(i, i + CHUNK_SIZE);
+        const chunkPayload = slice.map((r, offset) => {
+          const data: Record<string, string> = {};
+          headers.forEach((h, colIdx) => {
+            data[h] = r[colIdx] ?? "";
+          });
+          return { rowNumber: i + offset + 1, data };
+        });
+
+        setProgressLabel(
+          `Importing leads (${Math.min(i + CHUNK_SIZE, total).toLocaleString()} / ${total.toLocaleString()})...`
+        );
+
+        const chunkRes = await fetch(`/api/campaigns/${campaignId}/ingest-chunk`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rows: chunkPayload }),
+        });
+        if (!chunkRes.ok) {
+          const errData = (await chunkRes.json()) as { error?: string };
+          throw new Error(errData.error || "Failed to import CSV batch");
+        }
+      }
+
+      await fetch(`/api/campaigns/${campaignId}/ingest-complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ autoStart, parseErrorsCount: 0 }),
+      });
+
+      router.push(`/campaigns/${campaignId}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed");
+      const msg = err instanceof Error ? err.message : "Upload failed";
+      if (campaignId) {
+        await fetch(`/api/campaigns/${campaignId}/ingest-complete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ failed: true, errorMessage: msg }),
+        }).catch(() => {});
+      }
+      setError(msg);
       setSubmitting(false);
+      setProgressLabel("");
     }
   };
 
@@ -114,7 +202,7 @@ export default function NewCampaignPage() {
                   Drag and drop your CSV here, or{" "}
                   <span className="font-medium text-blue-600">choose file</span>
                 </span>
-                <span className="mt-1 text-xs text-slate-400">CSV (up to ~30,000+ rows, max 100 MB)</span>
+                <span className="mt-1 text-xs text-slate-400">CSV (up to ~30,000+ rows)</span>
               </>
             )}
             <input
@@ -143,7 +231,7 @@ export default function NewCampaignPage() {
                   <span className="font-medium text-blue-600">choose file</span>
                 </span>
                 <span className="mt-1 text-xs text-slate-400">
-                  PDF (ICP / Targeting Definition, max 10 MB)
+                  PDF (ICP / Targeting Definition, max 4 MB)
                 </span>
               </>
             )}
@@ -181,7 +269,7 @@ export default function NewCampaignPage() {
             className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2 text-sm font-medium text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
           >
             {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-            {submitting ? "Importing & Generating Prompts..." : "Create Campaign"}
+            {submitting ? progressLabel || "Importing..." : "Create Campaign"}
           </button>
         </div>
       </form>
